@@ -3,6 +3,7 @@ import ftplib
 import io
 import json
 import os
+import sqlite3
 import struct
 import sys
 import tempfile
@@ -10,6 +11,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
+import aurora_asset  # noqa: E402
 import xbox  # noqa: E402
 
 
@@ -60,6 +62,7 @@ class FakeAurora:
 
     def retrbinary(self, cmd, callback):
         path = cmd[5:]
+        path = path if path.startswith("/") else self.cwd_path.rstrip("/") + "/" + path
         if path not in self.files:
             raise ftplib.error_perm("550 File not found")
         callback(self.files[path])
@@ -393,6 +396,109 @@ class NovaTest(XboxTestCase):
         c.nova.call = refuse
         c.read_now()
         self.assertEqual(c.status()["now"]["error"], "login")
+
+
+class AuroraAssetTest(unittest.TestCase):
+    def test_header_matches_the_editor(self):
+        # ARGB_256 from AuroraAssetEditor's texture_header.rs tests (what AuroraAsset.dll writes).
+        want = [0x3, 0x1, 0, 0, 0, 0xFFFF0000, 0xFFFF0000, 0x02000002, 0x86, 0x001FE0FF, 0x0C14, 0, 0x0A00]
+        self.assertEqual(aurora_asset.texture_header(256, 256), struct.pack(">13I", *want))
+
+    def test_surface_sizes_match_the_editor(self):
+        for (w, hh), size in {(900, 600): 2334720, (420, 95): 172032, (1280, 720): 3768320, (64, 64): 16384}.items():
+            self.assertEqual(len(aurora_asset.encode(w, hh, bytes(w * hh * 4))[1]), size)
+
+    def test_pixels_are_stored_argb(self):
+        _, data = aurora_asset.encode(2, 1, bytes([1, 2, 3, 4, 5, 6, 7, 8]))
+        self.assertEqual(data[:8], bytes([4, 1, 2, 3, 8, 5, 6, 7]))
+
+    def test_empty_file(self):
+        e = aurora_asset.empty()
+        self.assertEqual(len(e), 2048)
+        self.assertEqual(e[:8], b"RXEA\0\0\0\1")
+        self.assertEqual(aurora_asset.present(e), ())
+
+    def test_banner_keeps_the_icon(self):
+        icon = aurora_asset.with_picture(None, "icon", 64, 64, b"\x10" * 64 * 64 * 4)
+        both = aurora_asset.with_picture(icon, "banner", 420, 95, b"\x20" * 420 * 95 * 4)
+        self.assertEqual(aurora_asset.present(both), (0, 1))
+        entries = aurora_asset.parse(both)
+        self.assertEqual(entries[0], aurora_asset.parse(icon)[0])
+        self.assertEqual(struct.unpack(">I", both[8:12])[0], len(both) - 2048)  # data size
+
+    def test_wrong_size_is_refused(self):
+        with self.assertRaises(ValueError):
+            aurora_asset.with_picture(None, "cover", 600, 800, bytes(600 * 800 * 4))
+
+
+class AuroraArtTest(XboxTestCase):
+    def setUp(self):
+        super().setUp()
+        db = os.path.join(self.base, "content.db")
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE ContentItems (Id INTEGER, Directory TEXT, Executable TEXT, TitleId INTEGER, TitleName TEXT)")
+        con.execute("INSERT INTO ContentItems VALUES (202, '\\apps\\homeapp', 'default.xex', 1297613664, 'HomeApp')")
+        con.execute("INSERT INTO ContentItems VALUES (185, '\\games\\halo 4', 'default.xex', 1297287449, 'Halo 4')")
+        con.commit()
+        con.close()
+        with open(db, "rb") as f:
+            self.ftp.files[xbox.AURORA_DB] = f.read()
+        self.ftp.dirs |= {"/Game", "/Game/Data", "/Game/Data/DataBases", "/Game/Data/GameData",
+                          "/Game/Data/GameData/4D580360_000000CA", "/Game/Data/GameData/4D530919_000000B9"}
+        self.ftp.files["/Game/Data/GameData/4D580360_000000CA/GC4D580360.asset"] = aurora_asset.empty()
+        self.ftp.files["/Game/Data/GameData/4D530919_000000B9/GC4D530919.asset"] = aurora_asset.with_picture(
+            None, "cover", 900, 600, bytes(900 * 600 * 4))
+
+    def read(self):
+        c = self.copier()
+        c.tick()
+        c.read_aurora()
+        c.tick()
+        return c
+
+    def test_titles_and_their_art(self):
+        titles = {t["name"]: t for t in self.read().status()["aurora"]["titles"]}
+        mp = titles["HomeApp"]
+        self.assertEqual((mp["db_id"], mp["title_id"], mp["app"]), ("000000CA", "4D580360", True))
+        self.assertFalse(mp["assets"]["cover"])
+        self.assertTrue(titles["Halo 4"]["assets"]["cover"])
+
+    def test_cover_upload_writes_the_asset_file(self):
+        c = self.read()
+        rgba = (bytes(range(256)) * 8438)[:900 * 600 * 4]
+        self.assertEqual(c.set_aurora_art("000000CA", "cover", 900, 600, rgba), (200, None))
+        c.tick()
+        body = self.ftp.files["/Game/Data/GameData/4D580360_000000CA/GC4D580360.asset"]
+        self.assertEqual(aurora_asset.present(body), (2,))
+        st = c.status()["aurora"]
+        self.assertEqual(st["last"]["result"], "done")
+        self.assertEqual(st["pending"], [])
+        self.assertTrue(next(t for t in st["titles"] if t["db_id"] == "000000CA")["assets"]["cover"])
+
+    def test_icon_upload_into_a_new_folder(self):
+        c = self.read()
+        del self.ftp.files["/Game/Data/GameData/4D580360_000000CA/GC4D580360.asset"]
+        self.ftp.dirs.discard("/Game/Data/GameData/4D580360_000000CA")
+        c.set_aurora_art("000000CA", "icon", 64, 64, bytes(64 * 64 * 4))
+        c.tick()
+        self.assertEqual(aurora_asset.present(self.ftp.files["/Game/Data/GameData/4D580360_000000CA/GL4D580360.asset"]), (0,))
+
+    def test_bad_requests(self):
+        c = self.read()
+        self.assertEqual(c.set_aurora_art("000000CA", "cover", 600, 800, bytes(600 * 800 * 4))[0], 400)
+        self.assertEqual(c.set_aurora_art("000000CA", "poster", 900, 600, bytes(900 * 600 * 4))[0], 400)
+        self.assertEqual(c.set_aurora_art("00000001", "icon", 64, 64, bytes(64 * 64 * 4))[0], 404)
+
+    def test_reload_only_from_the_menu(self):
+        c = self.read()
+        self.assertEqual(c.reload_aurora()[0], 409)  # Aurora's path not seen yet
+        calls = []
+        c.nova.call = lambda ip, path, form=None: calls.append((path, form)) or {}
+        c.aurora_xex = "\\Device\\Harddisk0\\Partition1\\AU0.5B\\Aurora.xex"
+        c.now = {"in_menu": True}
+        self.assertEqual(c.reload_aurora(), (200, None))
+        self.assertEqual(calls, [("/title/launch", {"exec": "Aurora.xex", "path": "\\Device\\Harddisk0\\Partition1\\AU0.5B",
+                                                    "type": "0"})])
 
 
 class ConfigTest(unittest.TestCase):

@@ -304,7 +304,169 @@ function play(g) {
   act('/api/play', { id: g.id });
 }
 
+// --- Aurora art: pictures in Aurora's own asset files (homebrew apps and games without nxeart have none) ---
+// The browser sizes the picture (Aurora wants exact sizes); the server writes the asset file (aurora_asset.py).
+const ART = {
+  cover: { w: 900, h: 600, label: 'Cover' },
+  background: { w: 1280, h: 720, label: 'Background' },
+  icon: { w: 64, h: 64, label: 'Icon' },
+  banner: { w: 420, h: 95, label: 'Banner' },
+};
+let pending = null;  // { title, kind, canvas } shown in #preview until uploaded or cancelled
+let askedAurora = false;
+
+function fill(ctx, img, x, y, w, hh) {  // scale to cover the box, centred, cropping the overflow
+  const s = Math.max(w / img.width, hh / img.height);
+  const dw = img.width * s;
+  const dh = img.height * s;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x, y, w, hh);
+  ctx.clip();
+  ctx.drawImage(img, x + (w - dw) / 2, y + (hh - dh) / 2, dw, dh);
+  ctx.restore();
+}
+
+function compose(img, kind, name) {
+  const { w, h: hh } = ART[kind];
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = hh;
+  const ctx = c.getContext('2d');
+  ctx.imageSmoothingQuality = 'high';
+  if (kind === 'cover' && img.width / img.height < 1.2) {
+    // A front cover. Aurora's cover is the whole box: back (left), spine, front (right 425 px).
+    ctx.fillStyle = '#0d0d0d';
+    ctx.fillRect(0, 0, w, hh);
+    ctx.filter = 'blur(14px) brightness(0.4)';
+    fill(ctx, img, -30, -30, 485, hh + 60);
+    ctx.filter = 'none';
+    ctx.fillStyle = '#0d0d0d';
+    ctx.fillRect(425, 0, 50, hh);
+    ctx.fillStyle = '#107c10';
+    ctx.fillRect(425, 0, 50, 46);
+    ctx.save();
+    ctx.translate(450, 70);
+    ctx.rotate(Math.PI / 2);
+    ctx.fillStyle = '#fff';
+    ctx.font = '600 22px system-ui, sans-serif';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(name.slice(0, 32), 0, 0, hh - 90);
+    ctx.restore();
+    fill(ctx, img, 475, 0, 425, hh);
+  } else {
+    fill(ctx, img, 0, 0, w, hh);
+  }
+  return c;
+}
+
+function pickPicture(t, kind) {
+  const input = h('input', { type: 'file', accept: 'image/*' });
+  input.addEventListener('change', async () => {
+    const file = input.files[0];
+    if (!file) return;
+    try {
+      const img = await createImageBitmap(file);  // not an <img>: the page's CSP blocks blob: pictures
+      pending = { title: t, kind, canvas: compose(img, kind, t.name) };
+      renderPreview();
+    } catch {
+      alert('That file isn’t a picture this browser can read.');
+    }
+  });
+  input.click();
+}
+
+function renderPreview() {
+  const box = $('preview');
+  box.hidden = !pending;
+  if (!pending) return replace(box);
+  const { title, kind, canvas } = pending;
+  canvas.className = `xb-preview-img ${kind}`;
+  replace(box,
+    canvas,
+    h('div', { class: 'xb-preview-main' },
+      h('strong', null, `${ART[kind].label} for ${title.name}`),
+      h('span', { class: 'xb-job-meta' }, `${ART[kind].w} × ${ART[kind].h}, as Aurora wants it.`
+        + (kind === 'cover' ? ' Aurora shows the right-hand part (the front) in its game list.' : '')),
+      h('div', { class: 'xb-preview-btns' },
+        h('button', { type: 'button', class: 'xb-btn', onclick: uploadPicture }, 'Send to Xbox'),
+        h('button', { type: 'button', class: 'xb-btn quiet', onclick: () => { pending = null; renderPreview(); } }, 'Cancel'))));
+  box.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+
+async function uploadPicture() {
+  if (!pending || busy) return;
+  const { title, kind, canvas } = pending;
+  const px = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+  const body = new Blob([px], { type: 'application/octet-stream' });
+  busy = true;
+  try {
+    const q = new URLSearchParams({ db: title.db_id, kind, w: canvas.width, h: canvas.height });
+    const res = await postJSON(`/api/aurora-art?${q}`, body, { timeout: 60000 });
+    data = res.status;
+    pending = null;
+    renderPreview();
+    render();
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    busy = false;
+    schedule();
+  }
+}
+
+function renderArtBar() {
+  const a = data.aurora;
+  const box = $('artbar');
+  box.hidden = filter !== 'art';
+  if (box.hidden) return;
+  const l = a.last && Date.now() - a.last.ended_ms < 3600 * 1000 ? a.last : null;
+  const missing = a.titles ? a.titles.filter((t) => !t.assets.cover).length : 0;
+  replace(box,
+    h('span', { class: 'grow' },
+      a.reading || (!a.titles && !a.error) ? 'Reading Aurora’s title list…'
+        : a.error ?? `${a.titles.length} titles in Aurora · ${missing} without a cover. Aurora shows new art after it restarts.`,
+      a.pending.length ? h('strong', null, ` Uploading ${a.pending.length} picture${a.pending.length > 1 ? 's' : ''}…`) : null,
+      l ? h('span', { class: l.result === 'done' ? 'ok' : 'fail' },
+        l.result === 'done' ? ` ${ART[l.kind].label} for ${l.name} is on the Xbox.` : ` ${l.name}: ${l.error}`) : null),
+    h('button', { type: 'button', class: 'xb-btn quiet', disabled: a.reading || !data.console.found || null,
+      onclick: () => act('/api/aurora-read', {}) }, 'Read again'),
+    h('button', { type: 'button', class: 'xb-btn', disabled: !a.can_reload || a.pending.length > 0 || null,
+      title: a.can_reload ? 'Restart Aurora so it loads the new art' : 'Only from Aurora’s menu, with no copy running',
+      onclick: () => confirm('Restart Aurora on the Xbox now?') && act('/api/aurora-reload', {}) }, 'Restart Aurora'));
+}
+
+function artTile(t) {
+  const up = new Set(data.aurora.pending.filter((p) => p.db_id === t.db_id).map((p) => p.kind));
+  const has = (key, label) => h('span', { class: `xb-has${t.assets[key] ? ' yes' : ''}` }, `${t.assets[key] ? '✓' : '✗'} ${label}`);
+  return h('article', { class: `xb-atile${t.assets.cover ? '' : ' nocover'}` },
+    h('div', { class: 'xb-info' },
+      h('span', { class: 'xb-name' }, t.name),
+      h('span', { class: 'xb-meta' }, `${t.app ? 'App' : 'Game'} · ${t.dir}`),
+      h('div', { class: 'xb-hasrow' }, has('cover', 'Cover'), has('background', 'Background'), has('icon_banner', 'Icon / banner')),
+      h('div', { class: 'xb-artbtns' }, Object.entries(ART).map(([kind, a]) =>
+        h('button', { type: 'button', class: 'xb-btn quiet', disabled: up.has(kind) || !data.console.found || null,
+          onclick: () => pickPicture(t, kind) }, up.has(kind) ? 'Uploading…' : `${a.label}…`)))));
+}
+
+function renderArt() {
+  const a = data.aurora;
+  if (!a.titles && !a.reading && !a.error && !askedAurora && data.console.found) {
+    askedAurora = true;
+    act('/api/aurora-read', {});
+  }
+  const q = $('search').value.trim().toLowerCase();
+  const list = (a.titles ?? []).filter((t) => !q || t.name.toLowerCase().includes(q) || t.dir.toLowerCase().includes(q))
+    .sort((x, y) => x.assets.cover - y.assets.cover);
+  $('count').textContent = a.titles ? 'Titles without a cover first. Pick a picture; you see it before it is sent.' : '';
+  if (!data.console.found) return replace($('grid'), h('p', { class: 'xb-empty' }, 'The Xbox must be on with Aurora open.'));
+  replace($('grid'), a.titles ? (list.length ? list.map(artTile) : h('p', { class: 'xb-empty' }, 'No titles match.')) : null);
+}
+
 function renderGrid() {
+  renderArtBar();
+  $('grid').classList.toggle('art', filter === 'art');
+  if (filter === 'art') return renderArt();
   const q = $('search').value.trim().toLowerCase();
   const list = data.games.filter((g) => (!q || g.name.toLowerCase().includes(q))
     && (filter === 'all' || (filter === 'on') === (g.state === 'complete')));
@@ -340,7 +502,8 @@ async function poll() {
 function schedule() {
   clearTimeout(timer);
   if (document.hidden) return;
-  const active = data && (data.job || data.queue.length || data.scanning || !data.library_ready || !data.console.checked_ms);
+  const active = data && (data.job || data.queue.length || data.scanning || !data.library_ready || !data.console.checked_ms
+    || data.aurora.reading || data.aurora.pending.length);
   timer = setTimeout(poll, active ? 2000 : 10000);
 }
 

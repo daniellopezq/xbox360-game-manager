@@ -6,6 +6,15 @@ versions. The running version is `VERSION` in `server.py` (`python3 server.py --
 
 ---
 
+## 0.2.0 (2026-12-03): Aurora art
+
+**Added**
+- **Aurora art** view: lists every title in Aurora's library (from its `content.db`) and sets its cover, background,
+  icon or banner from any picture, resized in the browser with a preview before sending.
+- `aurora_asset.py` writes Aurora's `.asset` files, following Aurora Asset Editor's source. Output matches the editor
+  byte for byte on its 23 uncompressed reference pictures.
+- **Restart Aurora** button (only from Aurora's menu, with no copy running).
+
 ## 0.1.0 (2026-11-05): first public release
 
 Split out of a home dashboard, where it has been copying games to a real Aurora console.

@@ -18,7 +18,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import xbox
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
+ART_MAX_BYTES = 1280 * 720 * 4  # the largest picture: a background, raw RGBA
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(BASE_DIR, "web")
 STATIC_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -154,12 +155,17 @@ class Handler(BaseHTTPRequestHandler):
         "/api/rescan": lambda c, b: (c.rescan(), (200, None))[1],
         "/api/name-drive": lambda c, b: c.name_drive(),
         "/api/drive-size": lambda c, b: c.set_capacity(b.get("gb")),
+        "/api/aurora-read": lambda c, b: (c.read_aurora(), (200, None))[1],
+        "/api/aurora-reload": lambda c, b: c.reload_aurora(),
     }
 
     def do_POST(self):
         if not self.allowed():
             return
-        action = self.ACTIONS.get(urllib.parse.urlsplit(self.path).path)
+        url = urllib.parse.urlsplit(self.path)
+        if url.path == "/api/aurora-art":
+            return self.post_art(url.query)
+        action = self.ACTIONS.get(url.path)
         if not action:
             return self.send_error_json(404, "No such action.")
         if self.cross_site():
@@ -178,6 +184,29 @@ class Handler(BaseHTTPRequestHandler):
         if "id" in body and not isinstance(body["id"], str):
             return self.send_error_json(400, "id must be a string.")
         status, message = action(self.copier, body)
+        if status != 200:
+            return self.send_error_json(status, message)
+        self.send_json({"ok": True, "status": self.copier.status()})
+
+    def post_art(self, query):
+        """POST /api/aurora-art?db=<8 hex>&kind=cover&w=900&h=600, body: raw RGBA (application/octet-stream)."""
+        self.close_connection = True  # early rejections leave the body unread
+        if self.cross_site():
+            return self.send_error_json(403, "Cross-origin requests are not allowed.")
+        if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/octet-stream":
+            return self.send_error_json(415, "Send application/octet-stream.")
+        q = urllib.parse.parse_qs(query)
+        db, kind, w, h = ((q.get(k) or [""])[0] for k in ("db", "kind", "w", "h"))
+        if not (re.match(r"^[0-9A-F]{8}$", db) and re.match(r"^[0-9]{1,5}$", w) and re.match(r"^[0-9]{1,5}$", h)):
+            return self.send_error_json(400, "Give db, kind, w and h.")
+        length = self.headers.get("Content-Length", "")
+        if self.headers.get("Transfer-Encoding") or not length.isdigit() or not 0 < int(length) <= ART_MAX_BYTES:
+            return self.send_error_json(413, "Send the picture with Content-Length, at most 1280x720.")
+        try:
+            raw = self.rfile.read(int(length))
+        except OSError:
+            return
+        status, message = self.copier.set_aurora_art(db, kind, int(w), int(h), raw)
         if status != 200:
             return self.send_error_json(status, message)
         self.send_json({"ok": True, "status": self.copier.status()})

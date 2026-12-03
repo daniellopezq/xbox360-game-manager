@@ -19,6 +19,11 @@ Now playing and Play: Aurora's web API (NOVA plugin) gives the running title and
 10 s while the page is open, and launches a game (POST /title/launch, as Aurora's own web UI does).
 Free space: Aurora reports none (no FTP command, no API call), so it is the drive's capacity (capacity_gb, typed in
 on the page once per drive) minus the system partitions minus everything on /Hdd1, counted by the drive scan.
+
+Aurora art: Aurora shows the pictures in its own .asset files (aurora_asset.py), not anything in the game folder,
+so homebrew apps and some games show no cover. The page lists Aurora's titles from its content.db (read over FTP
+into data_dir) and uploads a picture the browser has already sized; the worker merges it into the title's asset file.
+Aurora loads art when it starts, so the page offers a relaunch (only from its menu, with no copy running).
 Python 3 standard library only.
 """
 import concurrent.futures
@@ -31,12 +36,15 @@ import logging
 import os
 import re
 import socket
+import sqlite3
 import struct
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+import aurora_asset
 
 log = logging.getLogger("xboxmgr")
 
@@ -49,6 +57,9 @@ DATA_PARTITION_OFFSET = 0x130EB0000
 HDD1_DEVICE = "\\Device\\Harddisk0\\Partition1"
 MENU_TITLES = {"00000000", "FFFE07D1"}  # Aurora itself / the Xbox dashboard
 SPACE_MARGIN = 1 << 30                  # keep 1 GB free
+AURORA_DB = "/Game/Data/DataBases/content.db"   # /Game is Aurora's own folder in its FTP server
+AURORA_GAMEDATA = "/Game/Data/GameData"
+ART_QUEUE_MAX = 4
 LIST_LINE = re.compile(r"^([d-])\S+\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\w{3}\s+\d+\s+[\d:]+\s(.+)$")
 
 DEFAULT_XBOX_CONFIG = {
@@ -315,6 +326,12 @@ class XboxCopier:
         self.cancel_id = None
         self.want_rescan = False
         self.want_name = False
+        self.aurora = None               # {"titles": [...], "read_ms"} from Aurora's content.db
+        self.want_aurora = False
+        self.aurora_error = None
+        self.art_jobs = []               # pictures waiting to be uploaded (the worker does it)
+        self.art_last = None
+        self.aurora_xex = None           # Aurora's own path, seen in /title while in its menu (for the relaunch)
 
     # --- page API ---
     def status(self):
@@ -349,6 +366,16 @@ class XboxCopier:
                 "queue": list(self.queue),
                 "job": dict(self.job) if self.job else None,
                 "last": dict(self.last) if self.last else None,
+                "aurora": {
+                    "titles": [dict(t, assets=dict(t["assets"])) for t in self.aurora["titles"]] if self.aurora else None,
+                    "read_ms": self.aurora["read_ms"] if self.aurora else None,
+                    "reading": self.want_aurora,
+                    "error": self.aurora_error,
+                    "pending": [{"db_id": j["db_id"], "kind": j["kind"]} for j in self.art_jobs],
+                    "last": dict(self.art_last) if self.art_last else None,
+                    "can_reload": bool(self.aurora_xex and self.now and self.now.get("in_menu")
+                                       and not self.job and self.console["ip"]),
+                },
             }
 
     def send(self, gid):
@@ -449,6 +476,51 @@ class XboxCopier:
             self.drive = drive
         return 200, None
 
+    def read_aurora(self):
+        """Ask the worker to read Aurora's title list (and which titles have art)."""
+        with self.lock:
+            self.want_aurora = True
+        self.wake.set()
+
+    def set_aurora_art(self, db_id, kind, width, height, rgba):
+        """Queue a picture (straight RGBA, already the size Aurora wants) for one title in Aurora's list."""
+        if kind not in aurora_asset.KINDS:
+            return 400, "Unknown picture kind."
+        size = aurora_asset.KINDS[kind][2]
+        if (width, height) != size or len(rgba) != width * height * 4:
+            return 400, "A %s must be %dx%d." % (kind, size[0], size[1])
+        with self.lock:
+            t = next((t for t in (self.aurora or {}).get("titles", []) if t["db_id"] == db_id), None)
+            if not t:
+                return 404, "That title isn't in Aurora's list; read it again."
+            if len(self.art_jobs) >= ART_QUEUE_MAX:
+                return 409, "Still uploading the last pictures; try again in a moment."
+            self.art_jobs.append({"db_id": db_id, "title_id": t["title_id"], "name": t["name"], "kind": kind,
+                                  "width": width, "height": height, "rgba": bytes(rgba)})
+        self.wake.set()
+        return 200, None
+
+    def reload_aurora(self):
+        """Relaunch Aurora (it reads art when it starts). Only from its menu and with no copy running."""
+        with self.lock:
+            ip, xex = self.console["ip"], self.aurora_xex
+            ok = xex and self.now and self.now.get("in_menu") and not self.job and not self.art_jobs
+        if not ip:
+            return 409, "The Xbox isn't connected."
+        if not ok:
+            return 409, "Only from Aurora's menu, with no copy or upload running."
+        folder, _, exe = xex.rpartition("\\")
+        try:
+            self.nova.call(ip, "/title/launch", {"exec": exe, "path": folder, "type": "0"})
+        except (OSError, ValueError, PermissionError) as exc:
+            log.warning("xbox: relaunching Aurora failed (%s)", type(exc).__name__)
+            return 502, "Aurora didn't restart (%s)." % type(exc).__name__
+        log.info("xbox: relaunched Aurora")
+        with self.lock:
+            self.console["checked_ms"] = 0  # its FTP server restarts too
+            self.now_due = time.time() + 15
+        return 200, None
+
     def _space(self, rec):
         """{"capacity", "used", "free"} in bytes (capacity and free None without capacity_gb), or None before a scan."""
         if "other_bytes" not in rec:
@@ -503,7 +575,7 @@ class XboxCopier:
             self.wake.clear()
             if self.stopping.is_set():
                 break
-            if time.time() - self.seen > 90 and not self.queue:
+            if time.time() - self.seen > 90 and not self.queue and not self.art_jobs:
                 continue  # nobody is looking and nothing to copy
             try:
                 self.tick()
@@ -538,6 +610,8 @@ class XboxCopier:
         path = str(title.get("path") or "")
         in_menu = tid in MENU_TITLES or path.lower().endswith("aurora.xex")
         with self.lock:
+            if path.lower().endswith("aurora.xex") and path.startswith("\\Device\\"):
+                self.aurora_xex = path
             gid, name = None, None
             if not in_menu:
                 gid = next((k for k, g in self.library.items() if g["title_id"] == tid), None)
@@ -555,6 +629,10 @@ class XboxCopier:
             return
         if self.want_name:
             self._name_drive()
+        if self.want_aurora:
+            self._read_aurora()
+        while self.art_jobs and not self.stopping.is_set():
+            self._upload_art()
         drive_id = (self.drive or {}).get("id")
         if drive_id and (self.want_rescan or drive_id not in self.drives):
             self._inventory()
@@ -670,6 +748,84 @@ class XboxCopier:
         with self.lock:
             self.drive = drive
             self.want_rescan = True
+
+    # --- what is on the drive ---
+    # --- Aurora art ---
+    def _read_aurora(self):
+        """Aurora's titles (content.db) and which of them have a cover / background / icon+banner asset."""
+        with self.lock:
+            self.want_aurora = False
+        db_path = os.path.join(self.data_dir, "aurora-content.db")
+        try:
+            f = self._ftp()
+            try:
+                os.makedirs(self.data_dir, exist_ok=True)
+                with open(db_path + ".tmp", "wb") as out:
+                    f.retrbinary("RETR " + AURORA_DB, out.write)
+                os.replace(db_path + ".tmp", db_path)
+                rows = _content_rows(db_path)
+                folders = {n.upper(): n for is_dir, _, n in _list(f, AURORA_GAMEDATA) if is_dir}
+                titles = []
+                for r in rows:
+                    assets = {"cover": False, "background": False, "icon_banner": False}
+                    folder = folders.get("%s_%s" % (r["title_id"], r["db_id"]))
+                    if folder:
+                        sizes = {n.upper(): size for is_dir, size, n in _list(f, AURORA_GAMEDATA + "/" + folder)
+                                 if not is_dir}
+                        for key, prefix in (("cover", "GC"), ("background", "BK"), ("icon_banner", "GL")):
+                            assets[key] = sizes.get("%s%s.ASSET" % (prefix, r["title_id"]), 0) > aurora_asset.DATA_START
+                    titles.append(dict(r, assets=assets))
+            finally:
+                _quit(f)
+        except (OSError, ftplib.Error, EOFError, sqlite3.Error) as exc:
+            log.warning("xbox: reading Aurora's title list failed (%s)", type(exc).__name__)
+            with self.lock:
+                self.aurora_error = "Couldn't read Aurora's title list (%s)." % type(exc).__name__
+            return
+        titles.sort(key=lambda t: t["name"].lower())
+        with self.lock:
+            self.aurora = {"titles": titles, "read_ms": int(time.time() * 1000)}
+            self.aurora_error = None
+        log.info("xbox: %d titles in Aurora", len(titles))
+
+    def _upload_art(self):
+        with self.lock:
+            job = self.art_jobs[0]
+        entry, prefix, _ = aurora_asset.KINDS[job["kind"]]
+        folder = "%s/%s_%s" % (AURORA_GAMEDATA, job["title_id"], job["db_id"])
+        fname = "%s%s.asset" % (prefix, job["title_id"])
+        result, error = "done", None
+        try:
+            f = self._ftp()
+            try:
+                _mkdir(f, folder)
+                there = {n.lower(): size for is_dir, size, n in _list(f, folder) if not is_dir}
+                old = None
+                if there.get(fname.lower()):
+                    buf = io.BytesIO()
+                    f.retrbinary("RETR " + fname, buf.write)
+                    old = buf.getvalue()
+                body = aurora_asset.with_picture(old, job["kind"], job["width"], job["height"], job["rgba"])
+                f.cwd(folder)
+                f.storbinary("STOR " + fname, io.BytesIO(body), 65536)
+                saved = {n.lower(): size for is_dir, size, n in _list(f, folder) if not is_dir}.get(fname.lower())
+                if saved != len(body):
+                    raise ftplib.Error("the file on the Xbox is %s bytes, not %d" % (saved, len(body)))
+            finally:
+                _quit(f)
+        except (OSError, ftplib.Error, EOFError, ValueError) as exc:
+            result, error = "failed", _ftp_message(exc)
+            log.warning("xbox: Aurora %s for %s failed: %s", job["kind"], job["name"], error)
+        else:
+            log.info("xbox: Aurora %s for %s uploaded (%d KB)", job["kind"], job["name"], len(body) // 1024)
+        with self.lock:
+            self.art_jobs.pop(0)
+            if result == "done":
+                for t in (self.aurora or {}).get("titles", []):
+                    if t["db_id"] == job["db_id"]:
+                        t["assets"]["icon_banner" if prefix == "GL" else job["kind"]] = True
+            self.art_last = {"db_id": job["db_id"], "name": job["name"], "kind": job["kind"], "result": result,
+                             "error": error, "ended_ms": int(time.time() * 1000)}
 
     # --- what is on the drive ---
     def _inventory(self, only=None):
@@ -830,6 +986,22 @@ class XboxCopier:
                     window.pop(0)
                 if len(window) > 1 and now - window[0][0] >= 1:
                     self.job["speed"] = int((window[-1][1] - window[0][1]) / (now - window[0][0]))
+
+
+def _content_rows(db_path):
+    """[{"db_id", "title_id", "name", "dir", "app"}] from Aurora's content.db (ContentItems), ids as 8 hex digits."""
+    con = sqlite3.connect("file:%s?mode=ro" % urllib.parse.quote(db_path), uri=True)
+    try:
+        rows = con.execute("SELECT Id, TitleId, TitleName, Directory FROM ContentItems").fetchall()
+    finally:
+        con.close()
+    out = []
+    for db_id, tid, name, folder in rows:
+        folder = str(folder or "")
+        out.append({"db_id": "%08X" % (int(db_id) & 0xFFFFFFFF), "title_id": "%08X" % (int(tid or 0) & 0xFFFFFFFF),
+                    "name": str(name or "") or folder.rsplit("\\", 1)[-1] or "?", "dir": folder,
+                    "app": folder.lower().startswith("\\apps\\")})
+    return out
 
 
 def _state(g, there):

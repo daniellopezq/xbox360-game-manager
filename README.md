@@ -13,6 +13,7 @@ what is playing and the console's temperatures, and it copies games over Aurora'
   finishes it.
 - **Finds the Xbox by itself.** It scans the local network for Aurora's web UI, so the console's address can change.
 - **Now playing, temperatures, free space, Play.** From Aurora's web API (the NOVA plugin).
+- **Aurora art.** Set the cover, background, icon or banner Aurora shows for any title, including homebrew apps.
 - **Python 3 standard library only.** No packages, no build step, no database. Runs on old hardware.
 
 It needs a modded console (RGH/JTAG) running Aurora. It has been used with Aurora 0.5b and NOVA plugin 0.7 on a
@@ -54,6 +55,19 @@ Aurora can't report free space, so type the size printed on the drive (e.g. 500 
 drive's tag file. Free space is that size, minus the system partitions, minus everything on `/Hdd1`. A game that
 doesn't fit (with the rest of the queue, keeping 1 GB spare) isn't queued.
 
+## Aurora art
+
+Aurora shows only the pictures in its own `.asset` files, so homebrew apps and some games have a blank cover.
+
+1. With the Xbox at Aurora's menu, choose **Aurora art**. Titles without a cover are listed first.
+2. Tap **Cover…**, **Background…**, **Icon…** or **Banner…** on a title and pick any picture.
+3. Check the preview, then **Send to Xbox**.
+4. Tap **Restart Aurora**: it loads art only when it starts.
+
+The browser resizes the picture to what Aurora requires (cover 900×600, background 1280×720, icon 64×64, banner
+420×95). A full box cover is used as it is; a tall front picture becomes the front of the box. Background, icon and
+banner are scaled to fill, cropping the edges. The other pictures in the same file are kept.
+
 ## Configuration (`config.json`)
 
 | Key | Default | Meaning |
@@ -81,7 +95,9 @@ doesn't fit (with the rest of the queue, keeping 1 GB spare) isn't queued.
   page open and nothing is queued), the cover extraction (a minimal reader for the Xbox 360 STFS package format),
   title IDs from `default.xex` headers, and the web API client.
 - `server.py`: the HTTP server and the JSON API (`/api/status`, `/api/art/<id>.jpg`; POST `/api/send`, `/cancel`,
-  `/play`, `/rescan`, `/name-drive`, `/drive-size`).
+  `/play`, `/rescan`, `/name-drive`, `/drive-size`, `/aurora-read`, `/aurora-reload`, and `/aurora-art` with raw RGBA).
+- `aurora_asset.py`: Aurora's `.asset` format, written from the source of
+  [Aurora Asset Editor](https://github.com/XboxUnity/AuroraAssetEditor) (Unlicense); pictures are stored uncompressed.
 - `web/`: the page (plain ES modules and CSS).
 
 Aurora's FTP server has a few quirks this works around: no resume (REST), `SIZE` only with absolute paths, `LIST`
